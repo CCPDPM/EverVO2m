@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0e1a14"><link rel="manifest" href="manifest.json"><link rel="icon" href="icon.svg">
+<title>EverVO2m RunTwin</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0e1a14;color:#e8f3ec;font:15px system-ui,sans-serif;padding-bottom:env(safe-area-inset-bottom)}
+header{padding:12px 14px;background:#142a1f;display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:5}
+header b{font-size:18px}header b span{color:#3ddc84}header small{color:#8fb5a0;margin-left:auto}
+section{margin:10px;padding:12px;background:#17291f;border-radius:14px}
+label{font-size:12px;color:#8fb5a0;display:block;margin:6px 0 3px}
+select,input,button{width:100%;font:inherit;padding:10px;border-radius:10px;border:1px solid #2c4a3a;background:#0e1a14;color:#fff}
+button{background:#3ddc84;color:#06150c;font-weight:700;border:0}button.sec{background:#26402f;color:#e8f3ec}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.chips span{background:#0e1a14;border-radius:8px;padding:5px 8px;font-size:12.5px;color:#bfe3cd}
+canvas{width:100%;display:block;border-radius:12px;background:#0b140f}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
+.stats div{background:#0e1a14;border-radius:10px;padding:8px;text-align:center}.stats b{display:block;font-size:17px;color:#3ddc84}.stats small{color:#8fb5a0;font-size:11px}
+input[type=range]{padding:0;accent-color:#3ddc84}
+#list .it{display:flex;gap:10px;align-items:center;padding:8px;border-radius:10px;margin-bottom:5px;background:#0e1a14;cursor:pointer}
+#list .it.on{outline:2px solid #3ddc84}#list canvas{width:64px;height:64px;flex:none}
+#list .t{flex:1;font-size:13px}#list .t b{font-size:14px}
+h3{margin:0 0 8px;font-size:15px}
+</style></head><body>
+<header><b>EverVO2m <span>RunTwin</span></b><small id="ver">1-min digital twin</small></header>
+
+<section>
+<h3>1 · Route</h3>
+<select id="route"></select>
+<label>…or load your own GPX / GeoJSON</label>
+<input type="file" id="file" accept=".gpx,.geojson,.json,application/gpx+xml,application/json">
+<div class="chips" id="rinfo"></div>
+</section>
+
+<section>
+<h3>2 · Target (free choice)</h3>
+<label>Mode</label>
+<select id="mode">
+<option value="pkm">Pace – min/km</option><option value="pmi">Pace – min/mile</option>
+<option value="kmh">Speed – km/h</option><option value="mph">Speed – mph</option>
+<option value="time">Predicted total runtime (h:mm:ss)</option></select>
+<label id="vlabel">Value</label>
+<input id="val" inputmode="text" value="5:30">
+<div class="chips" id="conv"></div>
+</section>
+
+<section>
+<h3>3 · Twin of split <span id="sn"></span></h3>
+<canvas id="map"></canvas>
+<label style="display:flex;align-items:center;gap:8px;margin-top:6px"><input type="checkbox" id="osm" checked style="width:auto"> OpenStreetMap background (needs internet)</label>
+<input type="range" id="sl" min="0" value="0" style="margin-top:8px">
+<div class="row" style="margin-top:6px"><button class="sec" id="prev">◀ Prev</button><button id="play">▶ Play run</button><button class="sec" id="next">Next ▶</button></div>
+<div class="stats" id="stats"></div>
+</section>
+
+<section><h3>All 1-minute splits</h3><div id="list"></div></section>
+<script src="routes.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const R=6371008.8,rad=Math.PI/180;
+let pts=[],cum=[],total=0,v=0,splits=[],cur=0,timer=null,frac=0;
+
+/* ---------- parsing ---------- */
+function parseGeo(g){
+  if(g.type==='FeatureCollection')g=g.features.find(f=>/Line/.test(f.geometry.type));
+  if(g.type==='Feature')g=g.geometry;
+  let c=g.type==='MultiLineString'?[].concat(...g.coordinates):g.coordinates;
+  return c.map(p=>[p[1],p[0]]);
+}
+function parseGPX(t){
+  const d=new DOMParser().parseFromString(t,'text/xml');
+  let n=[...d.getElementsByTagName('trkpt')];if(!n.length)n=[...d.getElementsByTagName('rtept')];
+  return n.map(e=>[+e.getAttribute('lat'),+e.getAttribute('lon')]);
+}
+function hav(a,b){const dl=(b[0]-a[0])*rad,dn=(b[1]-a[1])*rad;
+  const h=Math.sin(dl/2)**2+Math.cos(a[0]*rad)*Math.cos(b[0]*rad)*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h));}
+function bearing(a,b){const y=Math.sin((b[1]-a[1])*rad)*Math.cos(b[0]*rad),
+  x=Math.cos(a[0]*rad)*Math.sin(b[0]*rad)-Math.sin(a[0]*rad)*Math.cos(b[0]*rad)*Math.cos((b[1]-a[1])*rad);
+  return (Math.atan2(y,x)/rad+360)%360;}
+const compass=b=>['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'][Math.round(b/22.5)%16];
+function setRoute(p){
+  pts=[];for(const q of p){if(isNaN(q[0])||isNaN(q[1]))continue;if(!pts.length||hav(pts[pts.length-1],q)>0.5)pts.push(q);}
+  cum=[0];for(let i=1;i<pts.length;i++)cum.push(cum[i-1]+hav(pts[i-1],pts[i]));
+  total=cum[cum.length-1]||0;
+  $('rinfo').innerHTML=`<span>${(total/1000).toFixed(2)} km</span><span>${(total/1609.344).toFixed(2)} mi</span><span>${pts.length} points</span>`;
+  recompute();
+}
+function at(d){ // interpolate position at distance d
+  d=Math.max(0,Math.min(total,d));let lo=0,hi=cum.length-1;
+  while(hi-lo>1){const m=(lo+hi)>>1;cum[m]<=d?lo=m:hi=m;}
+  const s=cum[hi]-cum[lo],t=s>0?(d-cum[lo])/s:0;
+  return [pts[lo][0]+(pts[hi][0]-pts[lo][0])*t,pts[lo][1]+(pts[hi][1]-pts[lo][1])*t,lo];
+}
+function segment(d0,d1){
+  const a=at(d0),b=at(d1),out=[[a[0],a[1]]];
+  for(let i=a[2]+1;i<cum.length&&cum[i]<d1;i++)if(cum[i]>d0)out.push(pts[i]);
+  out.push([b[0],b[1]]);return out;
+}
+
+/* ---------- target ---------- */
+const fmtT=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
+  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(x).padStart(2,'0');};
+const fmtP=(secPerUnit)=>{let s=Math.round(secPerUnit);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+function parseT(s){s=s.trim().replace(',','.');if(!s.includes(':'))return parseFloat(s)*60; // bare number = minutes
+  return s.split(':').map(parseFloat).reduce((a,x)=>a*60+x,0);}
+const hints={pkm:['Pace min/km (e.g. 5:30)','5:30'],pmi:['Pace min/mile (e.g. 8:50)','8:50'],kmh:['Speed km/h (e.g. 11.5)','11.0'],mph:['Speed mph (e.g. 7.0)','6.8'],time:['Predicted total runtime (e.g. 2:00:00 or 45:00)','2:00:00']};
+function recompute(){
+  const m=$('mode').value,x=$('val').value;let ms=0;
+  try{
+    if(m==='pkm')ms=1000/parseT(x);else if(m==='pmi')ms=1609.344/parseT(x);
+    else if(m==='kmh')ms=parseFloat(x.replace(',','.'))/3.6;else if(m==='mph')ms=parseFloat(x.replace(',','.'))*0.44704;
+    else ms=total/parseT(x);
+  }catch(e){}
+  if(!isFinite(ms)||ms<=0.3||ms>12||!total){$('conv').innerHTML='<span style="color:#ff8a80">Enter a valid value</span>';return;}
+  v=ms;
+  $('conv').innerHTML=`<span>${fmtP(1000/v)} min/km</span><span>${fmtP(1609.344/v)} min/mi</span><span>${(v*3.6).toFixed(2)} km/h</span><span>${(v*2.23694).toFixed(2)} mph</span><span>Total ${fmtT(total/v)}</span><span>${(v*60).toFixed(0)} m / split</span>`;
+  build();
+}
+function build(){
+  splits=[];const step=v*60;
+  for(let i=0;d0=i*step,d0<total-0.5;i++){
+    const d1=Math.min(total,d0+step),seg=segment(d0,d1);
+    const a=seg[0],b=seg[seg.length-1];
+    let len=0;for(let k=1;k<seg.length;k++)len+=hav(seg[k-1],seg[k]);
+    let turn=0;for(let k=2;k<seg.length;k++){let dd=bearing(seg[k-1],seg[k])-bearing(seg[k-2],seg[k-1]);dd=((dd+540)%360)-180;turn+=Math.abs(dd);}
+    const disp=hav(a,b);
+    splits.push({i,d0,d1,seg,len,t0:d0/v,t1:d1/v,brg:disp>1?bearing(a,b):0,disp,turn,sin:disp>1?len/disp:1});
+  }
+  var d0;
+  cur=Math.min(cur,splits.length-1);$('sl').max=splits.length-1;$('sl').value=cur;
+  $('list').innerHTML='';
+  splits.forEach(s=>{const el=document.createElement('div');el.className='it';el.id='it'+s.i;
+    el.innerHTML=`<canvas width="64" height="64"></canvas><div class="t"><b>Split ${s.i+1}</b> · ${fmtT(s.t0)}–${fmtT(s.t1)}<br>${(s.len).toFixed(0)} m · ${compass(s.brg)} · ${(s.d1/1000).toFixed(2)} km</div>`;
+    el.onclick=()=>{go(s.i)};$('list').appendChild(el);drawThumb(el.firstChild,s);});
+  go(cur);
+}
+
+/* ---------- drawing ---------- */
+function fit(list,w,h,pad,minSpan){
+  let la0=1e9,la1=-1e9,lo0=1e9,lo1=-1e9;
+  for(const p of list){la0=Math.min(la0,p[0]);la1=Math.max(la1,p[0]);lo0=Math.min(lo0,p[1]);lo1=Math.max(lo1,p[1]);}
+  const k=Math.cos((la0+la1)/2*rad);let W=(lo1-lo0)*k,H=la1-la0;
+  const ms=(minSpan||0)/111320;if(W<ms){const c=(lo0+lo1)/2;lo0=c-ms/2/k;lo1=c+ms/2/k;W=ms;}
+  if(H<ms){const c=(la0+la1)/2;la0=c-ms/2;la1=c+ms/2;H=ms;}
+  const sc=Math.min((w-2*pad)/W,(h-2*pad)/H),ox=(w-W*sc)/2,oy=(h-H*sc)/2;
+  return p=>[ox+(p[1]-lo0)*k*sc,h-(oy+(p[0]-la0)*sc)];
+}
+function line(c,list,f,col,wd){c.beginPath();list.forEach((p,i)=>{const q=f(p);i?c.lineTo(q[0],q[1]):c.moveTo(q[0],q[1]);});c.strokeStyle=col;c.lineWidth=wd;c.lineCap=c.lineJoin='round';c.stroke();}
+function dot(c,p,f,r,col){const q=f(p);c.beginPath();c.arc(q[0],q[1],r,0,7);c.fillStyle=col;c.fill();c.strokeStyle='#fff';c.lineWidth=2;c.stroke();}
+function setup(cv,h){const d=devicePixelRatio||1,w=cv.clientWidth;cv.width=w*d;cv.height=h*d;cv.style.height=h+'px';const c=cv.getContext('2d');c.scale(d,d);return [c,w,h];}
+function drawThumb(cv,s){const c=cv.getContext('2d'),f=fit(s.seg,64,64,8,60);
+  c.clearRect(0,0,64,64);line(c,s.seg,f,'#3ddc84',3);dot(c,s.seg[0],f,3,'#3ddc84');dot(c,s.seg[s.seg.length-1],f,3,'#ffd54a');}
+
+/* ---------- OSM tiles ---------- */
+/* Map tiles. The public OSM server is for light use only and blocks apps opened from file:// (no Referer).
+   For public use, create a free key at MapTiler/Stadia/Thunderforest and replace TILE_URL, e.g.
+   'https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?key=YOUR_KEY' (restrict the key to your domain)
+   and update TILE_ATTRIBUTION accordingly. */
+const TILE_URL='https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const TILE_ATTRIBUTION='© OpenStreetMap contributors';
+const tiles={};
+const t2lon=(x,z)=>x/2**z*360-180,t2lat=(y,z)=>Math.atan(Math.sinh(Math.PI*(1-2*y/2**z)))/rad;
+function drawTiles(c,f,w,h,lat){
+  const a=f([lat,0]),b=f([lat+0.001,0]),ppd=Math.abs(b[1]-a[1])*1000; // px per degree lat
+  const mpp=111320/ppd;
+  const z=Math.max(10,Math.min(18,Math.round(Math.log2(156543.03*Math.cos(lat*rad)/mpp))));
+  // visible bounds in lat/lon via inverse of f using two reference points
+  const o=f([lat,pts[0][1]]),k=Math.cos(lat*rad);
+  const inv=(x,y)=>[lat-(y-o[1])/ppd,pts[0][1]+(x-o[0])/(ppd*k)];
+  const tl=inv(0,0),br=inv(w,h);
+  const tx=(lo)=>(lo+180)/360*2**z,ty=(la)=>(1-Math.log(Math.tan(la*rad)+1/Math.cos(la*rad))/Math.PI)/2*2**z;
+  const x0=Math.floor(tx(tl[1])),x1=Math.floor(tx(br[1])),y0=Math.floor(ty(tl[0])),y1=Math.floor(ty(br[0]));
+  if((x1-x0+1)*(y1-y0+1)>40)return;
+  for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){
+    const key=z+'/'+x+'/'+y;let im=tiles[key];
+    if(!im){im=tiles[key]=new Image();im.crossOrigin='anonymous';im.referrerPolicy='strict-origin-when-cross-origin';
+      im.onload=()=>{im.ok=1;draw();};im.src=TILE_URL.replace('{z}',z).replace('{x}',x).replace('{y}',y);}
+    if(!im.ok)continue;
+    const p0=f([t2lat(y,z),t2lon(x,z)]),p1=f([t2lat(y+1,z),t2lon(x+1,z)]);
+    c.drawImage(im,p0[0],p0[1],p1[0]-p0[0]+0.5,p1[1]-p0[1]+0.5);
+  }
+}
+function draw(){
+  if(!splits.length)return;const s=splits[cur];
+  const [c,w,h]=setup($('map'),Math.min(420,innerWidth*1.0));
+  // zoomed twin of the split with the whole route as faint context
+  const ctx=[...s.seg];const f=fit(ctx,w,h,34,150);
+  c.fillStyle='#0b140f';c.fillRect(0,0,w,h);
+  // grid
+  c.strokeStyle='#14271c';c.lineWidth=1;for(let x=0;x<w;x+=40){c.beginPath();c.moveTo(x,0);c.lineTo(x,h);c.stroke();}for(let y=0;y<h;y+=40){c.beginPath();c.moveTo(0,y);c.lineTo(w,y);c.stroke();}
+  if($('osm').checked){c.globalAlpha=0.5;c.filter='grayscale(0.6) brightness(0.8)';drawTiles(c,f,w,h,s.seg[0][0]);c.filter='none';c.globalAlpha=1;
+    c.fillStyle='rgba(255,255,255,.75)';c.font='10px system-ui';c.textAlign='right';c.fillText(TILE_ATTRIBUTION,w-6,h-6);c.textAlign='left';}
+  line(c,pts,f,'#4f7a63',4);
+  line(c,s.seg,f,'#3ddc84',7);
+  // previous/next split hints
+  if(splits[cur-1])line(c,splits[cur-1].seg,f,'#5f7f6e',3);
+  if(splits[cur+1])line(c,splits[cur+1].seg,f,'#bfa23a',3);
+  dot(c,s.seg[0],f,7,'#3ddc84');dot(c,s.seg[s.seg.length-1],f,7,'#ffd54a');
+  // twin runner
+  const d=s.d0+(s.d1-s.d0)*frac,p=at(d);dot(c,p,f,10,'#ff5c8a');
+  c.fillStyle='#fff';c.font='bold 12px system-ui';{const tx='twin '+fmtT(d/v),px=f(p)[0],tw=c.measureText(tx).width;c.fillText(tx,px+14+tw>w?px-14-tw:px+14,f(p)[1]-14);}
+  // north arrow + scale
+  c.fillStyle='#8fb5a0';c.fillText('N ↑',w-34,20);
+  const mpp=(()=>{const a=f([s.seg[0][0],s.seg[0][1]]),b=f([s.seg[0][0],s.seg[0][1]+0.001]);return hav([s.seg[0][0],s.seg[0][1]],[s.seg[0][0],s.seg[0][1]+0.001])/Math.abs(b[0]-a[0]);})();
+  const sm=[20,50,100,200,500,1000].find(x=>x/mpp>60)||1000;c.fillStyle='#fff';c.fillRect(12,h-18,sm/mpp,3);c.fillText(sm+' m',12,h-24);
+  $('sn').textContent=`${cur+1} / ${splits.length}`;
+  $('stats').innerHTML=[
+   ['Time',fmtT(s.t0)+'–'+fmtT(s.t1)],['Distance',s.len.toFixed(0)+' m'],['Cumulative',(s.d1/1000).toFixed(2)+' km'],
+   ['Pace',fmtP(1000/v)+' /km'],['Heading',compass(s.brg)+' '+s.brg.toFixed(0)+'°'],['Windiness',s.sin.toFixed(2)+'×'],
+   ['Total turning',s.turn.toFixed(0)+'°'],['Remaining',((total-s.d1)/1000).toFixed(2)+' km'],['Progress',(s.d1/total*100).toFixed(0)+'%']
+  ].map(x=>`<div><b>${x[1]}</b><small>${x[0]}</small></div>`).join('');
+}
+function go(i){cur=Math.max(0,Math.min(splits.length-1,i));frac=0;$('sl').value=cur;
+  document.querySelectorAll('#list .it.on').forEach(e=>e.classList.remove('on'));
+  const e=$('it'+cur);if(e){e.classList.add('on');}draw();}
+function play(){
+  if(timer){clearInterval(timer);timer=null;$('play').textContent='▶ Play run';return;}
+  $('play').textContent='⏸ Pause';if(cur>=splits.length-1&&frac>=1){cur=0;}
+  timer=setInterval(()=>{frac+=0.04;if(frac>=1){if(cur>=splits.length-1){frac=1;draw();play();return;}cur++;frac=0;$('sl').value=cur;
+    document.querySelectorAll('#list .it.on').forEach(e=>e.classList.remove('on'));$('it'+cur).classList.add('on');}draw();},40);
+}
+
+/* ---------- wiring ---------- */
+ROUTES.forEach((r,i)=>$('route').add(new Option(r.name,i)));
+$('route').onchange=()=>setRoute(parseGeo(ROUTES[$('route').value].geo));
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;const t=await f.text();
+  try{const p=/\.gpx$/i.test(f.name)||t.trim().startsWith('<')?parseGPX(t):parseGeo(JSON.parse(t));
+    if(p.length<2)throw 0;ROUTES.push({name:f.name});$('route').add(new Option(f.name,ROUTES.length-1));$('route').value=ROUTES.length-1;setRoute(p);}
+  catch(x){alert('Could not read a track from this file.');}};
+$('mode').onchange=()=>{const h=hints[$('mode').value];$('vlabel').textContent=h[0];$('val').value=h[1];recompute();};
+$('val').oninput=recompute;
+$('sl').oninput=e=>go(+e.target.value);
+$('prev').onclick=()=>go(cur-1);$('next').onclick=()=>go(cur+1);$('play').onclick=play;
+$('osm').onchange=draw;addEventListener('resize',draw);
+if('serviceWorker'in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('sw.js');
+$('mode').onchange();setRoute(parseGeo(ROUTES[0].geo));
+</script></body></html>
